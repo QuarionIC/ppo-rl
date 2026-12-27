@@ -64,7 +64,7 @@ src/
   ppo.py     — GAE, PPOConfig, PPO.update (the clipped-objective update rule)
   train.py   — rollout collection loop, train(), evaluate()
 scripts/evaluate_seeds.py — multi-seed reliability check
-tests/       — GAE against the explicit sum, episode boundaries, an end-to-end solve
+tests/       — GAE against the explicit sum, episode boundaries, time limits, an end-to-end solve
 main.ipynb   — imports src/, explains the math, runs training, plots the learning
                curve, runs a qualitative post-training evaluation
 ```
@@ -106,24 +106,31 @@ episodes average 490. Eight seeds, each evaluated greedily on 30 fresh episodes:
 | **+ reward scaling (current)** | **8 / 8** | **500.0** | **500.0** |
 
 The current version needs 63k environment steps on average (38k to 92k), about 10 seconds per seed on
-one CPU core. Reproduce it with `uv run python -m scripts.evaluate_seeds`. Exact numbers vary a little
-across machines and library versions.
+one CPU core. An independent check on 12 further seeds (8 to 19) also solved every one. Exact numbers vary
+with machine and library versions (these used Gymnasium 1.4.0 and PyTorch 2.16).
+
+```bash
+uv run python -m scripts.evaluate_seeds                    # current version
+uv run python -m scripts.evaluate_seeds --reward-scale 1   # second row
+```
+
+The first row is the code at commit `c1d8dcd`.
 
 ### What was wrong
 
 An earlier version of this README claimed PPO "reliably" reached 500, based on one lucky seed.
 
-- **Critic scale (this is what mattered).** Discounted CartPole returns approach 100, but the clipped value
-  loss lets the critic move by only ±0.2 per rollout. On the two seeds checked, its explained variance was
-  still *below zero* after 50k steps (worse than predicting a constant), so the advantages were mostly noise.
-  Scaling rewards by `1 - gamma` puts targets in [0, 1], and explained variance averages about 0.8 at that
-  point (over the six seeds still training).
+- **Critic scale (this is what mattered).** Discounted CartPole returns approach 100, and the critic starts
+  near 0. After 30 rollouts (31k steps, seeds 0 to 3) it still predicted about half the average return
+  (12 against 24) and explained only 3% to 33% of its variance. Scaling rewards by `1 - gamma` puts returns in
+  [0, 1]: at the same point the critic is within about 3% of the average return and explains 93% to 97% of
+  the variance. Removing the value-loss clipping instead does not fix it.
 - **Autoreset.** Gymnasium >= 1.0 spends the step after each episode on the reset, ignoring the action and
   returning reward 0. Those bogus transitions went into the rollout buffer.
 - **Time limits.** Reaching step 500 was treated as failure (value 0) instead of bootstrapping from the
   critic's value of the final state.
 
-The last two are correctness fixes with no measurable effect on CartPole at this sample size.
+The last two are correctness fixes. On their own, with unscaled rewards, they made no measurable difference.
 
 ## Tests
 

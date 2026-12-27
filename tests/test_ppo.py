@@ -4,7 +4,7 @@ import torch
 
 from src.model import ActorCritic
 from src.ppo import compute_gae
-from src.train import TrainConfig, evaluate, make_vector_env, train
+from src.train import TrainConfig, bootstrap_time_limits, evaluate, make_vector_env, train
 
 
 def test_gae_matches_the_explicit_sum():
@@ -54,6 +54,21 @@ def test_time_limit_exposes_the_final_observation():
     assert t == 499 and trunc[0] and not term[0]
     assert np.abs(infos["final_obs"][0]).max() > 0
     assert infos["final_info"]["episode"]["r"][0] == 500
+
+
+def test_only_time_limits_are_bootstrapped():
+    torch.manual_seed(0)
+    model = ActorCritic(4, 2)
+    final = np.random.default_rng(0).normal(size=(4, 4)).astype(np.float32)
+    final_obs = np.array([None, final[1], final[2], final[3]], dtype=object)
+    #                      running  fell    cut off  fell exactly at the limit
+    terminated = np.array([False, True, False, True])
+    truncated = np.array([False, False, True, True])
+    reward = np.full(4, 0.01, dtype=np.float32)
+    out = bootstrap_time_limits(reward, terminated, truncated, final_obs, model, gamma=0.99)
+    value = model.forward(torch.as_tensor(final[2:3]))[1].item()
+    assert out == pytest.approx([0.01, 0.01, 0.01 + 0.99 * value, 0.01], abs=1e-6)
+    assert reward == pytest.approx([0.01] * 4)  # the input is not modified
 
 
 def test_solves_cartpole():

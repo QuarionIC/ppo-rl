@@ -43,6 +43,24 @@ def make_vector_env(env_id: str, n_envs: int, seed: int = 0) -> gym.vector.Vecto
     )
 
 
+def bootstrap_time_limits(reward, terminated, truncated, final_obs, model: ActorCritic, gamma: float):
+    """Add gamma * V(final state) to the last reward of every episode cut off by a time limit.
+
+    CartPole-v1 stops at 500 steps. That is a truncation, not a failure: the pole is still
+    up, so the return must bootstrap from V(final state) rather than from 0. Folding the
+    bootstrap into the reward lets `compute_gae` treat every episode boundary the same way.
+    """
+    cut = np.logical_and(truncated, np.logical_not(terminated))
+    if not cut.any():
+        return reward
+    last = torch.as_tensor(np.stack([final_obs[i] for i in np.flatnonzero(cut)]), dtype=torch.float32)
+    with torch.no_grad():
+        _, values = model.forward(last)
+    reward = np.array(reward, dtype=np.float32)
+    reward[cut] += gamma * values.numpy()
+    return reward
+
+
 @dataclass
 class TrainConfig:
     env_id: str = "CartPole-v1"
@@ -61,9 +79,9 @@ class TrainConfig:
     anneal_lr: bool = True
     # Multiply rewards by this before computing advantages (reported returns stay raw).
     # None means 1 - gamma, which maps discounted returns into [0, max reward]. The critic
-    # then regresses targets of order 1, the scale that both `learning_rate` and the
-    # +-clip_coef value clipping assume. Unscaled CartPole returns approach 100, and a
-    # critic allowed to move only 0.2 per rollout never catches up with them.
+    # starts near 0 and moves in small steps, so targets of order 1 are quick to fit while
+    # unscaled CartPole returns (up to ~100) are not: 30 rollouts in, the unscaled critic
+    # still predicts only about half the actual return.
     reward_scale: float | None = None
 
 
@@ -127,16 +145,9 @@ def train(config: TrainConfig | None = None, verbose: bool = True) -> TrainResul
             reward = np.asarray(reward, dtype=np.float32) * reward_scale
             done = np.logical_or(terminated, truncated).astype(np.float32)
 
-            # CartPole-v1 is cut off at 500 steps. That is a truncation, not a failure: the
-            # pole is still up, so the return must bootstrap from V(final state) rather
-            # than from 0. Folding gamma * V into the reward lets `compute_gae` treat
-            # every episode boundary the same way.
-            cut = np.logical_and(truncated, np.logical_not(terminated))
-            if cut.any():
-                final_obs = np.stack([infos["final_obs"][i] for i in np.flatnonzero(cut)])
-                with torch.no_grad():
-                    _, final_values = model.forward(torch.as_tensor(final_obs, dtype=torch.float32))
-                reward[cut] += cfg.ppo.gamma * final_values.numpy()
+            reward = bootstrap_time_limits(
+                reward, terminated, truncated, infos.get("final_obs"), model, cfg.ppo.gamma
+            )
 
             b_obs[t] = obs.numpy()
             b_actions[t] = action_np
