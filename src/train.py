@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 import gymnasium as gym
+from gymnasium.vector import AutoresetMode
 
 from src.model import ActorCritic
 from src.ppo import PPO, PPOConfig, compute_gae
@@ -33,7 +34,31 @@ def make_vector_env(env_id: str, n_envs: int, seed: int = 0) -> gym.vector.Vecto
             return env
         return _thunk
 
-    return gym.vector.SyncVectorEnv([make(i) for i in range(n_envs)])
+    # SAME_STEP: when an episode ends, the env resets inside that same `step` call.
+    # Gymnasium >= 1.0 defaults to NEXT_STEP, which instead spends the *following* step
+    # on the reset: it ignores the action, returns reward 0, and would add one bogus
+    # (terminal obs, ignored action) transition per episode to the rollout buffer.
+    return gym.vector.SyncVectorEnv(
+        [make(i) for i in range(n_envs)], autoreset_mode=AutoresetMode.SAME_STEP
+    )
+
+
+def bootstrap_time_limits(reward, terminated, truncated, final_obs, model: ActorCritic, gamma: float):
+    """Add gamma * V(final state) to the last reward of every episode cut off by a time limit.
+
+    CartPole-v1 stops at 500 steps. That is a truncation, not a failure: the pole is still
+    up, so the return must bootstrap from V(final state) rather than from 0. Folding the
+    bootstrap into the reward lets `compute_gae` treat every episode boundary the same way.
+    """
+    cut = np.logical_and(truncated, np.logical_not(terminated))
+    if not cut.any():
+        return reward
+    last = torch.as_tensor(np.stack([final_obs[i] for i in np.flatnonzero(cut)]), dtype=torch.float32)
+    with torch.no_grad():
+        _, values = model.forward(last)
+    reward = np.array(reward, dtype=np.float32)
+    reward[cut] += gamma * values.numpy()
+    return reward
 
 
 @dataclass
@@ -52,6 +77,12 @@ class TrainConfig:
     # policy approaches a near-optimal deterministic behaviour, large steps
     # become more likely to overshoot rather than improve it.
     anneal_lr: bool = True
+    # Multiply rewards by this before computing advantages (reported returns stay raw).
+    # None means 1 - gamma, which maps discounted returns into [0, max reward]. The critic
+    # starts near 0 and moves in small steps, so targets of order 1 are quick to fit while
+    # unscaled CartPole returns (up to ~100) are not: 30 rollouts in, the unscaled critic
+    # still predicts only about half the actual return.
+    reward_scale: float | None = None
 
 
 @dataclass
@@ -81,6 +112,7 @@ def train(config: TrainConfig | None = None, verbose: bool = True) -> TrainResul
     obs, _ = envs.reset(seed=cfg.seed)
     obs = torch.as_tensor(obs, dtype=torch.float32)
 
+    reward_scale = 1.0 - cfg.ppo.gamma if cfg.reward_scale is None else cfg.reward_scale
     n_iterations = cfg.total_timesteps // (cfg.n_envs * cfg.n_steps)
     global_step = 0
 
@@ -110,7 +142,12 @@ def train(config: TrainConfig | None = None, verbose: bool = True) -> TrainResul
             action_np = action.numpy()
 
             next_obs, reward, terminated, truncated, infos = envs.step(action_np)
+            reward = np.asarray(reward, dtype=np.float32) * reward_scale
             done = np.logical_or(terminated, truncated).astype(np.float32)
+
+            reward = bootstrap_time_limits(
+                reward, terminated, truncated, infos.get("final_obs"), model, cfg.ppo.gamma
+            )
 
             b_obs[t] = obs.numpy()
             b_actions[t] = action_np
@@ -119,11 +156,11 @@ def train(config: TrainConfig | None = None, verbose: bool = True) -> TrainResul
             b_rewards[t] = reward
             b_dones[t] = done
 
-            # gymnasium's RecordEpisodeStatistics (inside a vector env) reports
-            # finished-episode info via the "_episode" boolean mask + "episode" dict.
-            if "episode" in infos:
-                finished = infos["_episode"]
-                ep_returns = infos["episode"]["r"]
+            # With SAME_STEP autoreset, info from the step that ended an episode is under
+            # "final_info" (the top level describes the freshly reset episode).
+            if "final_info" in infos:
+                finished = infos["final_info"]["_episode"]
+                ep_returns = infos["final_info"]["episode"]["r"]
                 for env_idx, is_finished in enumerate(finished):
                     if is_finished:
                         r = float(ep_returns[env_idx])
